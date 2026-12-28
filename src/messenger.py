@@ -99,14 +99,13 @@ class MessengerClient:
         }
 
 
-    def _encrypt_gov_key(self, mk: bytes, name: str) -> tuple[bytes, tuple[bytes, bytes], bytes]:
+    def _encrypt_gov_key(self, mk: bytes) -> tuple[bytes, tuple[bytes, bytes], bytes]:
         """Encrypt a message key under a fresh DH key for government access."""
         gov_ephemeral = generate_eg()
         shared_gov = compute_dh(gov_ephemeral["private"], self.gov_public_key)
         gov_aes_key = hmac_to_aes_key(shared_gov, gov_encryption_data_str)
         iv_gov = gen_random_salt()
-        # Bug: passes recipient name as authenticated_data, mismatching gov_decrypt()
-        c_gov = encrypt_with_gcm(gov_aes_key, mk, iv_gov, name)
+        c_gov = encrypt_with_gcm(gov_aes_key, mk, iv_gov)
         return gov_ephemeral["public"], c_gov, iv_gov
 
 
@@ -162,7 +161,7 @@ class MessengerClient:
 
         state["CKs"], mk = self._kdf_ck(state["CKs"])
         receiver_iv = gen_random_salt()
-        v_gov, c_gov, iv_gov = self._encrypt_gov_key(mk, name)
+        v_gov, c_gov, iv_gov = self._encrypt_gov_key(mk)
         header = {
             "dh": state["DHs"]["public"],
             "receiver_iv": receiver_iv,
