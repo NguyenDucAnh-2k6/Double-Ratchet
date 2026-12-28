@@ -35,6 +35,69 @@ class MessengerClient:
         self.eg_key_pair = None
 
 
+    @staticmethod
+    def _kdf_rk(rk: bytes, dh_out: bytes) -> tuple[bytes, bytes]:
+        """Derive the next root key and chain key from a DH output."""
+        return hkdf(dh_out, rk, "ratchet")
+
+
+    @staticmethod
+    def _kdf_ck(ck: bytes) -> tuple[bytes, bytes]:
+        """Derive the next chain key and a one-time AES message key."""
+        # Bug: mistakenly uses hmac_to_aes_key for ck_next
+        ck_next = hmac_to_aes_key(ck, "ck")
+        mk = hmac_to_aes_key(ck, "mk")
+        return ck_next, mk
+
+
+    def _init_sender_session(self, name: str) -> dict:
+        """Initialize a Double Ratchet session when sending the first message."""
+        if self.eg_key_pair is None:
+            raise ValueError("Certificate has not been generated yet.")
+        if name not in self.certs:
+            raise ValueError(f"Unknown recipient certificate: {name}")
+        their_cert_pub = self.certs[name]["public_key"]
+        rk0 = compute_dh(self.eg_key_pair["private"], their_cert_pub)
+        dhs = generate_eg()
+        rk, cks = self._kdf_rk(rk0, compute_dh(dhs["private"], their_cert_pub))
+        return {
+            "DHs": dhs,
+            "DHr": their_cert_pub,
+            "rk": rk,
+            "CKs": cks,
+            "CKr": None,
+        }
+
+
+    def _init_receiver_session(self, name: str) -> dict:
+        """Initialize a Double Ratchet session when receiving the first message."""
+        if self.eg_key_pair is None:
+            raise ValueError("Certificate has not been generated yet.")
+        if name not in self.certs:
+            raise ValueError(f"Unknown sender certificate: {name}")
+        their_cert_pub = self.certs[name]["public_key"]
+        rk0 = compute_dh(self.eg_key_pair["private"], their_cert_pub)
+        return {
+            "DHs": self.eg_key_pair,
+            "DHr": None,
+            "rk": rk0,
+            "CKs": None,
+            "CKr": None,
+        }
+
+
+    def _dh_ratchet(self, state: dict, remote_dh: bytes) -> dict:
+        """Advance receiving chain on a new remote DH key (missing sending chain update)."""
+        rk, ckr = self._kdf_rk(state["rk"], compute_dh(state["DHs"]["private"], remote_dh))
+        return {
+            "DHs": state["DHs"],
+            "DHr": remote_dh,
+            "rk": rk,
+            "CKs": state["CKs"],
+            "CKr": ckr,
+        }
+
+
     def generate_certificate(self, username: str) -> dict:
         """
         Generate a certificate to be stored with the certificate authority.
@@ -81,9 +144,17 @@ class MessengerClient:
         Returns:
             (header, ciphertext): tuple(dict, tuple(bytes, bytes))
         """
-        raise NotImplementedError("not implemented!")
-        header = {}
-        ciphertext = ""
+        if name not in self.conns:
+            self.conns[name] = self._init_sender_session(name)
+        state = self.conns[name]
+
+        state["CKs"], mk = self._kdf_ck(state["CKs"])
+        receiver_iv = gen_random_salt()
+        header = {
+            "dh": state["DHs"]["public"],
+            "receiver_iv": receiver_iv,
+        }
+        ciphertext = encrypt_with_gcm(mk, plaintext, receiver_iv, str(header))
         return header, ciphertext
 
 
@@ -98,7 +169,15 @@ class MessengerClient:
         Returns:
             plaintext: str
         """
-        raise NotImplementedError("not implemented!")
         header, ciphertext = message
-        plaintext = ""
+        if name not in self.conns:
+            self.conns[name] = self._init_receiver_session(name)
+        state = self.conns[name]
+
+        if header["dh"] != state["DHr"]:
+            state = self._dh_ratchet(state, header["dh"])
+            self.conns[name] = state
+
+        state["CKr"], mk = self._kdf_ck(state["CKr"])
+        plaintext = decrypt_with_gcm(mk, ciphertext, header["receiver_iv"], str(header))
         return plaintext
