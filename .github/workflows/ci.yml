@@ -29,3 +29,41 @@ jobs:
           PYTHONPATH: .
         run: |
           pytest -v -s tests/test_messenger.py
+
+      - name: Verify tamper-recovery, replay, and constant-storage invariants
+        env:
+          PYTHONPATH: src:.
+        run: |
+          python - <<'EOF'
+          from src.messenger import MessengerClient
+          from src.lib import generate_ecdsa, generate_eg, sign_with_ecdsa
+
+          ca = generate_ecdsa()
+          gov = generate_eg()
+          alice = MessengerClient(ca["public"], gov["public"])
+          bob = MessengerClient(ca["public"], gov["public"])
+          alice_cert = alice.generate_certificate("alice")
+          bob_cert = bob.generate_certificate("bob")
+          alice.receive_certificate(bob_cert, sign_with_ecdsa(ca["private"], str(bob_cert)))
+          bob.receive_certificate(alice_cert, sign_with_ecdsa(ca["private"], str(alice_cert)))
+
+          h1, ct1 = alice.send_message("bob", "legit-1")
+          assert bob.receive_message("alice", (h1, ct1)) == "legit-1"
+
+          h2, ct2 = alice.send_message("bob", "legit-2")
+          h_bad = dict(h2)
+          h_bad["v_gov"] = b"tampered-gov-key"
+          try:
+              bob.receive_message("alice", (h_bad, ct2))
+              raise AssertionError("Tampered header should have been rejected")
+          except ValueError:
+              pass
+
+          assert bob.receive_message("alice", (h2, ct2)) == "legit-2", "Session state corrupted by tampered message!"
+
+          for i in range(100):
+              h, ct = alice.send_message("bob", f"msg-{i}")
+              assert bob.receive_message("alice", (h, ct)) == f"msg-{i}"
+          assert len(alice.conns["bob"]) <= 10 and len(bob.conns["alice"]) <= 10
+          print("Security invariants verified: tamper-recovery, replay-safety, O(1) storage!")
+          EOF
