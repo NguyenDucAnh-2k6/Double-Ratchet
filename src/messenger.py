@@ -44,8 +44,7 @@ class MessengerClient:
     @staticmethod
     def _kdf_ck(ck: bytes) -> tuple[bytes, bytes]:
         """Derive the next chain key and a one-time AES message key."""
-        # Bug: mistakenly uses hmac_to_aes_key for ck_next
-        ck_next = hmac_to_aes_key(ck, "ck")
+        ck_next = hmac_to_hmac_key(ck, "ck")
         mk = hmac_to_aes_key(ck, "mk")
         return ck_next, mk
 
@@ -87,13 +86,15 @@ class MessengerClient:
 
 
     def _dh_ratchet(self, state: dict, remote_dh: bytes) -> dict:
-        """Advance receiving chain on a new remote DH key (missing sending chain update)."""
+        """Advance both receiving and sending chains on a new remote DH key."""
         rk, ckr = self._kdf_rk(state["rk"], compute_dh(state["DHs"]["private"], remote_dh))
+        dhs = generate_eg()
+        rk, cks = self._kdf_rk(rk, compute_dh(dhs["private"], remote_dh))
         return {
-            "DHs": state["DHs"],
+            "DHs": dhs,
             "DHr": remote_dh,
             "rk": rk,
-            "CKs": state["CKs"],
+            "CKs": cks,
             "CKr": ckr,
         }
 
