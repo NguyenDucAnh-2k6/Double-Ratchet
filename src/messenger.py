@@ -109,7 +109,7 @@ class MessengerClient:
 
     def _dh_ratchet(self, state: dict, remote_dh: bytes) -> dict:
         """Advance both receiving and sending chains on a new remote DH key."""
-        # Bug: forgot to record PN = state["Ns"] before resetting Ns = 0
+        pn = state["Ns"]
         rk, ckr = self._kdf_rk(state["rk"], compute_dh(state["DHs"]["private"], remote_dh))
         dhs = generate_eg()
         rk, cks = self._kdf_rk(rk, compute_dh(dhs["private"], remote_dh))
@@ -121,7 +121,7 @@ class MessengerClient:
             "CKr": ckr,
             "Ns": 0,
             "Nr": 0,
-            "PN": 0,
+            "PN": pn,
             "MKSKIPPED": state["MKSKIPPED"],
         }
 
