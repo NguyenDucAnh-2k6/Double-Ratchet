@@ -185,14 +185,19 @@ class MessengerClient:
             plaintext: str
         """
         header, ciphertext = message
-        if name not in self.conns:
-            self.conns[name] = self._init_receiver_session(name)
-        state = self.conns[name]
+        required_fields = ("dh", "receiver_iv", "v_gov", "c_gov", "iv_gov")
+        if not isinstance(header, dict) or any(field not in header for field in required_fields):
+            raise ValueError("Invalid message header.")
+
+        state = dict(self.conns[name]) if name in self.conns else self._init_receiver_session(name)
 
         if header["dh"] != state["DHr"]:
             state = self._dh_ratchet(state, header["dh"])
-            self.conns[name] = state
+
+        if state["CKr"] is None:
+            raise ValueError("Receiving chain key is not initialized.")
 
         state["CKr"], mk = self._kdf_ck(state["CKr"])
         plaintext = decrypt_with_gcm(mk, ciphertext, header["receiver_iv"], str(header))
+        self.conns[name] = state
         return plaintext
