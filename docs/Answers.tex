@@ -1,0 +1,94 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+
+\pagestyle{fancy}
+\setlength{\headheight}{14pt}
+\fancyhf{}
+\lhead{IT4010E --- Lab: End-to-End Encrypted Chat}
+\rhead{Answers}
+\cfoot{\thepage}
+
+\title{\textbf{Lab: End-to-End Encrypted Chat} \\ \large Short-Answer Questions}
+\author{IT4010E --- Introduction to Cryptography and Security \\ SoICT --- Hanoi University of Science and Technology}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{enumerate}[label=\textbf{Question \arabic*.}, leftmargin=*, itemsep=1em]
+
+\item \textit{Suppose Alice and Bob do a DH ratchet step only once every ten messages. Is the chat still semantically secure against an eavesdropper who never steals a key? Why?}
+
+\textbf{Answer:} Yes, the chat remains semantically secure against a passive eavesdropper who never steals any key. Even without performing a DH ratchet step on every message, the symmetric-key ratchet still derives a fresh, pseudorandom one-time message key $mk = \text{HMAC}(ck, c_1)$ for each message, and every message is encrypted with AES-GCM using a fresh random IV. Because the initial root key, chain keys, HMAC, and AES-GCM remain indistinguishable from random to an adversary without any secret key, ciphertexts leak no information about the underlying plaintexts.
+
+\item \textit{Suppose they never change their DH keys. What happens to forward secrecy and to break-in recovery?}
+
+\textbf{Answer:}
+\begin{itemize}[leftmargin=1.5em, topsep=0.3em]
+    \item \textbf{Forward secrecy:} As long as each party advances the symmetric ratchet ($ck' = \text{HMAC}(ck, c_2)$) and deletes old chain keys $ck$ and message keys $mk$ immediately after use, an attacker who steals only the current symmetric chain key cannot invert HMAC to recover past message keys. However, if the static long-term DH/certificate keys are ever compromised and the attacker recorded the session from the beginning, the attacker can recompute $rk_0$ and re-derive the entire chain of message keys from the start, breaking forward secrecy.
+    \item \textbf{Break-in recovery:} Break-in recovery (post-compromise security) is \textbf{completely lost}. Without rotating DH ratchet keys, no fresh DH entropy is ever mixed into the root key, so once an attacker steals the current root/chain key state, they can passively derive all future chain keys and decrypt every subsequent message indefinitely.
+\end{itemize}
+
+\item \textit{Look at this conversation: (1) Alice, (2) Alice, (3) Bob, (4) Alice, (5) Bob. How long is the longest sending chain of Alice? And of Bob? Explain.}
+
+\textbf{Answer:}
+\begin{itemize}[leftmargin=1.5em, topsep=0.3em]
+    \item \textbf{Alice's longest sending chain has length 2.} Alice sends messages 1 and 2 consecutively before receiving any message from Bob, so both messages advance the same initial sending chain. When Alice receives Bob's reply (message 3), she performs a DH ratchet step and starts a new sending chain for message 4 (length 1).
+    \item \textbf{Bob's longest sending chain has length 1.} Bob sends message 3 on his first sending chain (length 1). Before sending message 5, Bob receives message 4 from Alice, which triggers a DH ratchet step and creates a new sending chain for message 5 (also length 1).
+\end{itemize}
+
+\item \textit{Mallory recorded all the ciphertexts. She steals all the keys on Alice's phone just before Alice sends message 4. She still cannot learn the locker code. Which security property is this, and how does the Double Ratchet provide it?}
+
+\textbf{Answer:} This property is \textbf{Forward Secrecy} (compromising current keys does not expose past messages). Double Ratchet guarantees it here because:
+\begin{enumerate}[label=(\alph*), leftmargin=1.5em, topsep=0.2em]
+    \item When Alice received and decrypted Bob's message 3 (``The code is 4071.''), she derived its one-time message key $mk_3$ from her receiving chain key $ck_r$, immediately advanced $ck_r$ via the one-way HMAC KDF, and deleted both $mk_3$ and the previous $ck_r$. Because HMAC is one-way, Mallory cannot invert Alice's current keys to recover $mk_3$.
+    \item Furthermore, receiving message 3 triggered a DH ratchet step on Alice's phone, updating the root key $rk$ via HKDF and replacing her previous DH ratchet key pair, so earlier key material is completely erased before message 4 is sent.
+\end{enumerate}
+
+\item \textit{Give one reason why the government access in this lab may not work well against criminals. What are its main risks for normal users?}
+
+\textbf{Answer:}
+\begin{itemize}[leftmargin=1.5em, topsep=0.3em]
+    \item \textbf{Why it is ineffective against criminals:} Criminals can use modified/open-source clients that omit or corrupt the escrow fields (\texttt{v\_gov}, \texttt{c\_gov}, \texttt{iv\_gov}), add an independent end-to-end encryption layer over the plaintext before passing it to the chat client, or simply use messaging apps without key escrow.
+    \item \textbf{Main risks for normal users:}
+    \begin{enumerate}[label=(\arabic*), leftmargin=1.5em, topsep=0.2em]
+        \item \emph{Single point of failure:} A single fixed government private key $d_G$ can decrypt every message for all users. If $d_G$ is leaked, stolen by attackers, or abused by insiders, the confidentiality of all users' past and future communications is compromised at scale, nullifying forward secrecy and break-in recovery against any holder of $d_G$.
+        \item \emph{Increased attack surface and surveillance risk:} Normal users who cannot easily switch away face mass surveillance exposure and potential implementation bugs in the added escrow mechanism.
+    \end{enumerate}
+\end{itemize}
+
+\item \textit{Compare ECDSA and RSA signatures: key generation time, signing time, signature length and verification time. You can run \texttt{src/question\_6\_code.py} to measure them.}
+
+\textbf{Answer:} Running \texttt{src/question\_6\_code.py} (which benchmarks ECDSA on curve NIST P-384 with SHA-384 against 4096-bit RSA-PSS with SHA-256 on the message \texttt{"using cryptography correctly is very important"}) gives the following measurements:
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Metric} & \textbf{ECDSA (P-384)} & \textbf{RSA (4096-bit, PSS)} \\
+\midrule
+Key generation time & $0.00\text{ ms}$ ($< 1\text{ ms}$) & $21390.81\text{ ms}$ ($\approx 21.4\text{ s}$) \\
+Signing time        & $15.89\text{ ms}$                   & $75.59\text{ ms}$ \\
+Signature length    & $96\text{ bytes}$                   & $512\text{ bytes}$ \\
+Verification time   & $10.09\text{ ms}$                   & $7.71\text{ ms}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}[leftmargin=1.5em, topsep=0.3em]
+    \item \textbf{Key generation:} ECDSA is orders of magnitude faster because it only samples a random 384-bit scalar and computes one point multiplication, whereas 4096-bit RSA must search for and primality-test two large 2048-bit primes.
+    \item \textbf{Signing:} ECDSA is substantially faster ($\sim 4.8\times$ faster here) because elliptic-curve scalar multiplication on P-384 is much cheaper than 4096-bit modular exponentiation with a full-size private exponent.
+    \item \textbf{Signature length:} ECDSA signatures are compact ($96\text{ bytes}$, two 48-byte field elements), whereas 4096-bit RSA signatures are $512\text{ bytes}$ ($>5\times$ larger).
+    \item \textbf{Verification:} RSA verification is slightly faster than ECDSA verification because RSA typically uses a small public exponent ($e = 65537$, requiring very few modular multiplications), whereas ECDSA verification requires two elliptic-curve scalar multiplications.
+\end{itemize}
+
+\end{enumerate}
+
+\end{document}
