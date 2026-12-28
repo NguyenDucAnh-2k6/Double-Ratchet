@@ -66,7 +66,7 @@ class MessengerClient:
             None
         """
         if not verify_with_ecdsa(self.ca_public_key, str(certificate), signature):
-            raise ValueError("Invalid signature")
+            raise ValueError("Tampering detected!")
         self.certs[certificate["username"]] = certificate
 
 
