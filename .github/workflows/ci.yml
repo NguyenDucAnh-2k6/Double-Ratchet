@@ -67,3 +67,45 @@ jobs:
           assert len(alice.conns["bob"]) <= 10 and len(bob.conns["alice"]) <= 10
           print("Security invariants verified: tamper-recovery, replay-safety, O(1) storage!")
           EOF
+
+      - name: Verify bonus out-of-order and skipped-message handling
+        env:
+          PYTHONPATH: src:.
+        run: |
+          python - <<'EOF'
+          from src.messenger import MessengerClient
+          from src.lib import generate_ecdsa, generate_eg, sign_with_ecdsa
+
+          ca = generate_ecdsa()
+          gov = generate_eg()
+          alice = MessengerClient(ca["public"], gov["public"])
+          bob = MessengerClient(ca["public"], gov["public"])
+          alice_cert = alice.generate_certificate("alice")
+          bob_cert = bob.generate_certificate("bob")
+          alice.receive_certificate(bob_cert, sign_with_ecdsa(ca["private"], str(bob_cert)))
+          bob.receive_certificate(alice_cert, sign_with_ecdsa(ca["private"], str(alice_cert)))
+
+          # Alice sends 4 messages; Bob only receives m0 before replying (m1, m2, m3 delayed!)
+          m0 = alice.send_message("bob", "msg0")
+          m1 = alice.send_message("bob", "msg1")
+          m2 = alice.send_message("bob", "msg2")
+          m3 = alice.send_message("bob", "msg3")
+          assert bob.receive_message("alice", m0) == "msg0"
+
+          # Bob replies, triggering a DH ratchet on Alice (Alice must record PN=4)
+          b0 = bob.send_message("alice", "bob0")
+          assert alice.receive_message("bob", b0) == "bob0"
+
+          # Alice sends a4 in new DH epoch; Bob receives a4 BEFORE m1, m2, m3 arrive!
+          a4 = alice.send_message("bob", "msg4")
+          assert bob.receive_message("alice", a4) == "msg4"
+
+          # Delayed tail messages from previous DH epoch must still decrypt using PN-skipped keys
+          assert bob.receive_message("alice", m3) == "msg3", "Failed to decrypt late tail message m3 (missing PN)!"
+          assert bob.receive_message("alice", m1) == "msg1"
+          assert bob.receive_message("alice", m2) == "msg2"
+
+          assert len(alice.conns["bob"]["MKSKIPPED"]) == 0
+          assert len(bob.conns["alice"]["MKSKIPPED"]) == 0
+          print("Bonus out-of-order & cross-DH-ratchet verification passed!")
+          EOF

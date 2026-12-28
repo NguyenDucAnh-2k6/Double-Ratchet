@@ -18,8 +18,9 @@ from lib import (
     decrypt_with_gcm,
     gov_encryption_data_str
 )
-
 class MessengerClient:
+    MAX_SKIP = 1000
+
     def __init__(self, cert_authority_public_key: bytes, gov_public_key: bytes):
         """
         The certificate authority DSA public key is used to
@@ -65,6 +66,10 @@ class MessengerClient:
             "rk": rk,
             "CKs": cks,
             "CKr": None,
+            "Ns": 0,
+            "Nr": 0,
+            "PN": 0,
+            "MKSKIPPED": {},
         }
 
 
@@ -82,11 +87,29 @@ class MessengerClient:
             "rk": rk0,
             "CKs": None,
             "CKr": None,
+            "Ns": 0,
+            "Nr": 0,
+            "PN": 0,
+            "MKSKIPPED": {},
         }
+
+
+    def _skip_message_keys(self, state: dict, until: int) -> None:
+        """Derive and store message keys for skipped messages up to `until`."""
+        if state["Nr"] + self.MAX_SKIP < until:
+            raise ValueError("Too many skipped messages.")
+        if state["CKr"] is not None:
+            while state["Nr"] < until:
+                state["CKr"], mk = self._kdf_ck(state["CKr"])
+                state["MKSKIPPED"][(state["DHr"], state["Nr"])] = mk
+                state["Nr"] += 1
+        elif until > 0:
+            raise ValueError("Invalid previous chain length.")
 
 
     def _dh_ratchet(self, state: dict, remote_dh: bytes) -> dict:
         """Advance both receiving and sending chains on a new remote DH key."""
+        pn = state["Ns"]
         rk, ckr = self._kdf_rk(state["rk"], compute_dh(state["DHs"]["private"], remote_dh))
         dhs = generate_eg()
         rk, cks = self._kdf_rk(rk, compute_dh(dhs["private"], remote_dh))
@@ -96,6 +119,10 @@ class MessengerClient:
             "rk": rk,
             "CKs": cks,
             "CKr": ckr,
+            "Ns": 0,
+            "Nr": 0,
+            "PN": pn,
+            "MKSKIPPED": state["MKSKIPPED"],
         }
 
 
@@ -160,10 +187,14 @@ class MessengerClient:
         state = self.conns[name]
 
         state["CKs"], mk = self._kdf_ck(state["CKs"])
+        msg_num = state["Ns"]
+        state["Ns"] += 1
         receiver_iv = gen_random_salt()
         v_gov, c_gov, iv_gov = self._encrypt_gov_key(mk)
         header = {
             "dh": state["DHs"]["public"],
+            "pn": state["PN"],
+            "n": msg_num,
             "receiver_iv": receiver_iv,
             "v_gov": v_gov,
             "c_gov": c_gov,
@@ -185,19 +216,35 @@ class MessengerClient:
             plaintext: str
         """
         header, ciphertext = message
-        required_fields = ("dh", "receiver_iv", "v_gov", "c_gov", "iv_gov")
+        required_fields = ("dh", "pn", "n", "receiver_iv", "v_gov", "c_gov", "iv_gov")
         if not isinstance(header, dict) or any(field not in header for field in required_fields):
             raise ValueError("Invalid message header.")
+        if not isinstance(header["pn"], int) or not isinstance(header["n"], int) or header["pn"] < 0 or header["n"] < 0:
+            raise ValueError("Invalid message sequence number.")
 
-        state = dict(self.conns[name]) if name in self.conns else self._init_receiver_session(name)
+        state = self.conns[name] if name in self.conns else self._init_receiver_session(name)
+        new_state = {**state, "MKSKIPPED": dict(state["MKSKIPPED"])}
 
-        if header["dh"] != state["DHr"]:
-            state = self._dh_ratchet(state, header["dh"])
+        skipped_key = (header["dh"], header["n"])
+        if skipped_key in new_state["MKSKIPPED"]:
+            mk = new_state["MKSKIPPED"].pop(skipped_key)
+            plaintext = decrypt_with_gcm(mk, ciphertext, header["receiver_iv"], str(header))
+            self.conns[name] = new_state
+            return plaintext
 
-        if state["CKr"] is None:
+        if header["dh"] != new_state["DHr"]:
+            self._skip_message_keys(new_state, header["pn"])
+            new_state = self._dh_ratchet(new_state, header["dh"])
+
+        if header["n"] < new_state["Nr"]:
+            raise ValueError("Replay or already-decrypted message.")
+
+        self._skip_message_keys(new_state, header["n"])
+        if new_state["CKr"] is None:
             raise ValueError("Receiving chain key is not initialized.")
 
-        state["CKr"], mk = self._kdf_ck(state["CKr"])
+        new_state["CKr"], mk = self._kdf_ck(new_state["CKr"])
+        new_state["Nr"] += 1
         plaintext = decrypt_with_gcm(mk, ciphertext, header["receiver_iv"], str(header))
-        self.conns[name] = state
+        self.conns[name] = new_state
         return plaintext
