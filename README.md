@@ -1,14 +1,33 @@
 # Double Ratchet — 4-Actor WSL Terminal Demo
 
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![PyCryptodome](https://img.shields.io/badge/PyCryptodome-3.20.0-4B8BBE)
+![Protocol](https://img.shields.io/badge/Protocol-Signal%20Double%20Ratchet-2EA043)
+![Environment](https://img.shields.io/badge/Env-WSL%20%2F%20Linux-FCC624?logo=linux&logoColor=black)
+![tmux](https://img.shields.io/badge/Layout-tmux%202x2-1BB91F?logo=tmux&logoColor=white)
+
 Demo tương tác 4 tiến trình độc lập chạy trực tiếp trên [`src/messenger.py`](src/messenger.py) (không chỉnh sửa bất kỳ file đề bài nào trong `src/` hay `tests/`).
 
 ---
 
-## 1. Khởi chạy & Điều hướng
+## 1. Yêu cầu, Khởi chạy & Điều hướng
+
+### Yêu cầu (Requirements)
+- **Môi trường:** WSL (Ubuntu/Debian) hoặc Linux
+- **Python:** `python3` (khuyến nghị Python 3.10+)
+- **Thư viện Python** ([`requirements.txt`](requirements.txt)):
+  - `pycryptodome==3.20.0` (ECC P-384, ECDSA, AES-GCM, HMAC, HKDF)
+  - `timeout_decorator==0.5.0` (dùng khi chạy `tests/test_messenger.py`)
+- **Công cụ terminal:** `tmux` (khuyến nghị để tự chia 4 pane 2×2; nếu không có sẽ fallback sang `wt.exe` hoặc chạy tay)
+
+### Cài đặt & Khởi chạy
 
 Trong WSL, tại thư mục gốc của repo:
 
 ```bash
+pip install -r requirements.txt
+sudo apt install tmux   # bỏ qua nếu đã cài tmux
+
 chmod +x demo.sh
 ./demo.sh
 ```
