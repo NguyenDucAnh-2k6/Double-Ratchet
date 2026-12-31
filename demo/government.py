@@ -24,9 +24,12 @@ from common import (
     YELLOW,
     JsonLineReader,
     b64d,
+    compute_dh,
     decode_ciphertext,
     decode_header,
-    gov_decrypt,
+    decrypt_with_gcm,
+    gov_encryption_data_str,
+    hmac_to_aes_key,
     send_json,
     short_hex,
 )
@@ -40,6 +43,7 @@ class GovernmentCLI:
         self.gov_priv: bytes | None = None
         self.lock = threading.Lock()
         self.packets: dict[int, dict[str, Any]] = {}
+        self.verbose = True
         self.running = True
 
     def _p(self, msg: str) -> None:
@@ -50,24 +54,52 @@ class GovernmentCLI:
         self._p(f"{BOLD}{BLUE}║  GOVERNMENT — Lawful Escrow Decryption       ║{RESET}")
         self._p(f"{BOLD}{BLUE}║  Priv: holds gov_private_key (d_G)           ║{RESET}")
         self._p(f"{BOLD}{BLUE}╚══════════════════════════════════════════════╝{RESET}")
-        self._p(f"{DIM}Auto-decrypts captured packets via (v_gov, c_gov, iv_gov). Commands: list, decrypt <id|all>, leak, help, quit{RESET}\n")
+        self._p(f"{DIM}Auto-decrypts captured packets via (v_gov, c_gov, iv_gov). Commands: list, decrypt <id|all>, verbose on|off, leak, help, quit{RESET}\n")
 
     def _print_help(self) -> None:
         self._p(f"{BOLD}Government Commands:{RESET}")
         self._p("  list               Show captured wire packets")
         self._p("  decrypt <id|all>   Re-decrypt packet(s) with d_G")
+        self._p("  verbose on|off     Show S_gov, K_gov, mk escrow trace per packet (default: on)")
         self._p("  leak               Simulate d_G compromise (send key to adversary)")
         self._p("  help | quit")
 
-    def _decrypt_packet(self, pkt: dict[str, Any]) -> tuple[bool, str]:
+    def _decrypt_packet_detail(self, pkt: dict[str, Any]) -> tuple[bool, str, dict[str, bytes] | None]:
         if self.gov_priv is None:
-            return False, "gov_private_key not loaded"
+            return False, "gov_private_key not loaded", None
         try:
             hdr = decode_header(pkt["header"])
             ct = decode_ciphertext(pkt["ciphertext"])
-            return True, gov_decrypt(self.gov_priv, hdr, ct)
+            s_gov = compute_dh(self.gov_priv, hdr["v_gov"])
+            k_gov = hmac_to_aes_key(s_gov, gov_encryption_data_str)
+            mk = decrypt_with_gcm(k_gov, hdr["c_gov"], hdr["iv_gov"], decode_bytes=False)
+            pt = decrypt_with_gcm(mk, ct, hdr["receiver_iv"], str(hdr))
+            return True, pt, {
+                "v_gov": hdr["v_gov"],
+                "iv_gov": hdr["iv_gov"],
+                "c_gov": hdr["c_gov"][0],
+                "s_gov": s_gov,
+                "k_gov": k_gov,
+                "mk": mk,
+            }
         except Exception as exc:
-            return False, f"{type(exc).__name__}: {exc}"
+            return False, f"{type(exc).__name__}: {exc}", None
+
+    def _print_gov_trace(self, info: dict[str, bytes]) -> None:
+        if not self.verbose:
+            return
+        self._p(
+            f"{DIM}  ├─ escrow :{RESET} "
+            f"v_gov={short_hex(info['v_gov'], 4)}  "
+            f"iv_gov={short_hex(info['iv_gov'], 4)}  "
+            f"c_gov={short_hex(info['c_gov'], 4)}"
+        )
+        self._p(
+            f"{DIM}  └─ derived:{RESET} "
+            f"S_gov={short_hex(info['s_gov'], 4)}  "
+            f"K_gov={short_hex(info['k_gov'], 4)}  "
+            f"mk={short_hex(info['mk'], 4)}"
+        )
 
     def _recv_loop(self, reader: JsonLineReader) -> None:
         try:
@@ -88,12 +120,14 @@ class GovernmentCLI:
                     tag_info = f" [{tag}]" if tag != "normal" else ""
                     with self.lock:
                         self.packets[pid] = pkt
-                    ok, result = self._decrypt_packet(pkt)
+                    ok, result, info = self._decrypt_packet_detail(pkt)
                     if ok:
                         self._p(
                             f"{BLUE}[ESCROW #{pid}]{RESET} {pkt['from']}->{pkt['to']} "
                             f"(n={pkt['header']['n']}){tag_info}: {GREEN}{result}{RESET}"
                         )
+                        if info is not None:
+                            self._print_gov_trace(info)
                     else:
                         self._p(
                             f"{BLUE}[ESCROW #{pid}]{RESET} {pkt['from']}->{pkt['to']}{tag_info}: "
@@ -144,9 +178,14 @@ class GovernmentCLI:
                         if not pkt:
                             self._p(f"{YELLOW}Packet #{pid} not found.{RESET}")
                             continue
-                        ok, result = self._decrypt_packet(pkt)
+                        ok, result, info = self._decrypt_packet_detail(pkt)
                         color = GREEN if ok else RED
                         self._p(f"  #{pid}: {color}{result}{RESET}")
+                        if ok and info is not None:
+                            self._print_gov_trace(info)
+                elif cmd == "verbose" and len(parts) == 2 and parts[1].lower() in ("on", "off"):
+                    self.verbose = parts[1].lower() == "on"
+                    self._p(f"{DIM}[GOV] Verbose escrow trace -> {'ON' if self.verbose else 'OFF'}{RESET}")
                 elif cmd == "leak":
                     send_json(sock, {"type": "gov_leak"})
                     self._p(f"{BOLD}{MAGENTA}[ALERT] Simulated d_G leak sent to adversary!{RESET}")

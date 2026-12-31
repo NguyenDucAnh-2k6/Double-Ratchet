@@ -49,6 +49,8 @@ class ChatAgent:
         self.lock = threading.Lock()
         self.ready = threading.Event()
         self.peer_cert_ready = False
+        self.verbose = True
+        self.last_gov: dict[str, Any] | None = None
         self.running = True
 
     def _p(self, msg: str) -> None:
@@ -59,15 +61,80 @@ class ChatAgent:
         self._p(f"{BOLD}{self.color}║  {self.role.upper():<6} — Double Ratchet Chat Client        ║{RESET}")
         self._p(f"{BOLD}{self.color}║  Peer: {self.peer:<6} | Priv: CA_pub + Gov_pub only  ║{RESET}")
         self._p(f"{BOLD}{self.color}╚══════════════════════════════════════════════╝{RESET}")
-        self._p(f"{DIM}Type a message to send, or /burst <n>, /state, /help, /quit{RESET}\n")
+        self._p(f"{DIM}Type a message to send, or /burst <n>, /state, /verbose on|off, /help, /quit{RESET}\n")
 
     def _print_help(self) -> None:
         self._p(f"{BOLD}Commands:{RESET}")
-        self._p("  <text>      Send encrypted message to " + self.peer)
-        self._p("  /burst <n>  Send n consecutive messages (symmetric ratchet chain)")
-        self._p("  /state      Inspect internal Double Ratchet state (rk, CK, DH, MKSKIPPED)")
-        self._p("  /help       Show this help")
-        self._p("  /quit       Exit")
+        self._p("  <text>            Send encrypted message to " + self.peer)
+        self._p("  /burst <n>        Send n consecutive messages (symmetric ratchet chain)")
+        self._p("  /state            Inspect internal Double Ratchet state (rk, CK, DH, MKSKIPPED, gov)")
+        self._p("  /verbose on|off   Auto-print rk, CKs, CKr, DH & gov escrow on every message (default: on)")
+        self._p("  /help             Show this help")
+        self._p("  /quit             Exit")
+
+    def _snapshot_state(self) -> dict[str, Any] | None:
+        if self.client is None:
+            return None
+        st = self.client.conns.get(self.peer)
+        if st is None:
+            return None
+        return {
+            "rk": st["rk"],
+            "CKs": st["CKs"],
+            "CKr": st["CKr"],
+            "DHs": st["DHs"]["public"] if st["DHs"] else None,
+            "DHr": st["DHr"],
+            "Ns": st["Ns"],
+            "Nr": st["Nr"],
+            "PN": st["PN"],
+            "skipped": len(st["MKSKIPPED"]),
+        }
+
+    def _fmt_field(self, label: str, before: bytes | None, after: bytes | None, n: int = 4) -> str:
+        changed = before != after
+        val = short_hex(after, n)
+        if changed:
+            return f"{label}={YELLOW}{val}*{RESET}"
+        return f"{label}={val}"
+
+    def _print_step_trace(
+        self,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        header: dict[str, Any],
+    ) -> None:
+        if not self.verbose or after is None:
+            return
+        b = before or {
+            "rk": None,
+            "CKs": None,
+            "CKr": None,
+            "DHs": None,
+            "DHr": None,
+        }
+        dh_changed = before is None or b["DHs"] != after["DHs"] or b["DHr"] != after["DHr"]
+        rk_tag = f" {MAGENTA}[DH-RATCHET]{RESET}" if (before is not None and b["rk"] != after["rk"]) else ""
+        if before is None:
+            rk_tag = f" {MAGENTA}[INIT]{RESET}"
+        self._p(
+            f"{DIM}  ├─ state:{RESET} "
+            f"{self._fmt_field('rk', b['rk'], after['rk'])}  "
+            f"{self._fmt_field('CKs', b['CKs'], after['CKs'])}  "
+            f"{self._fmt_field('CKr', b['CKr'], after['CKr'])}  "
+            f"Ns={after['Ns']} Nr={after['Nr']} PN={after['PN']} skip={after['skipped']}{rk_tag}"
+        )
+        if dh_changed:
+            self._p(
+                f"{DIM}  ├─ dh   :{RESET} "
+                f"{self._fmt_field('DHs.pub', b['DHs'], after['DHs'])}  "
+                f"{self._fmt_field('DHr', b['DHr'], after['DHr'])}"
+            )
+        self._p(
+            f"{DIM}  └─ gov  :{RESET} "
+            f"v_gov={short_hex(header['v_gov'], 4)}  "
+            f"iv_gov={short_hex(header['iv_gov'], 4)}  "
+            f"c_gov={short_hex(header['c_gov'][0], 4)}"
+        )
 
     def _print_state(self) -> None:
         with self.lock:
@@ -89,6 +156,13 @@ class ChatAgent:
             if st["MKSKIPPED"]:
                 skipped_ns = sorted({k[1] for k in st["MKSKIPPED"].keys()})
                 self._p(f"  Skipped n   : {skipped_ns}")
+            self._p(f"  gov_pub     : {short_hex(self.client.gov_public_key)}")
+            if self.last_gov is not None:
+                self._p(
+                    f"  last escrow : v_gov={short_hex(self.last_gov['v_gov'])}  "
+                    f"iv_gov={short_hex(self.last_gov['iv_gov'])}  "
+                    f"c_gov={short_hex(self.last_gov['c_gov'][0])}"
+                )
 
     def _recv_loop(self, reader: JsonLineReader) -> None:
         try:
@@ -137,16 +211,33 @@ class ChatAgent:
                     try:
                         with self.lock:
                             assert self.client is not None
+                            before = self._snapshot_state()
                             pt = self.client.receive_message(sender, (header, ct))
+                            after = self._snapshot_state()
+                            self.last_gov = {
+                                "v_gov": header["v_gov"],
+                                "iv_gov": header["iv_gov"],
+                                "c_gov": header["c_gov"],
+                            }
                         self._p(
                             f"{BOLD}{GREEN}[RECV #{pkt_id}] {sender} (n={header['n']}, pn={header['pn']}){tag_info}:{RESET} {pt}"
                         )
+                        self._print_step_trace(before, after, header)
                     except Exception as exc:
+                        with self.lock:
+                            unchanged = self._snapshot_state()
                         self._p(
                             f"{BOLD}{RED}[BLOCKED #{pkt_id}] from {sender} (n={header['n']}, pn={header['pn']}){tag_info}: "
                             f"{type(exc).__name__}: {exc}{RESET}"
                         )
                         self._p(f"{DIM}  -> Atomic state preserved; next valid message will still decrypt.{RESET}")
+                        if self.verbose and unchanged is not None:
+                            self._p(
+                                f"{DIM}  └─ state unchanged:{RESET} "
+                                f"rk={short_hex(unchanged['rk'], 4)}  "
+                                f"CKr={short_hex(unchanged['CKr'], 4)}  "
+                                f"Nr={unchanged['Nr']} skip={unchanged['skipped']}"
+                            )
 
                 elif mtype == "event":
                     self._p(f"{MAGENTA}[NET] {msg['text']}{RESET}")
@@ -162,7 +253,14 @@ class ChatAgent:
                 self._p(f"{YELLOW}[SYS] Waiting for {self.peer}'s CA-signed certificate...{RESET}")
                 return
             try:
+                before = self._snapshot_state()
                 header, ct = self.client.send_message(self.peer, text)
+                after = self._snapshot_state()
+                self.last_gov = {
+                    "v_gov": header["v_gov"],
+                    "iv_gov": header["iv_gov"],
+                    "c_gov": header["c_gov"],
+                }
             except Exception as exc:
                 self._p(f"{RED}[ERR] send_message failed: {exc}{RESET}")
                 return
@@ -178,6 +276,7 @@ class ChatAgent:
         self._p(
             f"{self.color}[SENT -> {self.peer}] (n={header['n']}, pn={header['pn']}, dh={short_hex(header['dh'], 4)}):{RESET} {text}"
         )
+        self._print_step_trace(before, after, header)
 
     def run(self) -> None:
         self._print_banner()
@@ -205,6 +304,14 @@ class ChatAgent:
                     continue
                 if line == "/state":
                     self._print_state()
+                    continue
+                if line.startswith("/verbose"):
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].lower() in ("on", "off"):
+                        self.verbose = parts[1].lower() == "on"
+                        self._p(f"{DIM}[SYS] Verbose state trace -> {'ON' if self.verbose else 'OFF'}{RESET}")
+                    else:
+                        self._p(f"{YELLOW}Usage: /verbose on|off (currently {'ON' if self.verbose else 'OFF'}){RESET}")
                     continue
                 if line.startswith("/burst"):
                     parts = line.split()
